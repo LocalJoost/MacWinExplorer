@@ -3,9 +3,22 @@
 Explorer for Mac: a native macOS (AppKit) file manager that looks and behaves like the Windows 11 File Explorer,
 with TortoiseGit-style Git integration.
 
-Build & install to `~/Applications/Explorer.app`:
+## Download
+
+Get `MacWinExplorer-x.y.z.zip` from [Releases](https://github.com/LocalJoost/MacWinExplorer/releases),
+unzip it and drag **Explorer** to your Applications folder. Requires macOS 14 or later; runs on Apple silicon and Intel.
+
+The app is not notarized by Apple, so the first time you open it macOS says it cannot verify it.
+Click **Done**, then open **System Settings ▸ Privacy & Security**, scroll down and click **Open Anyway** next to
+"Explorer was blocked". You only have to do this once.
+
+## Build from source
+
+Needs the Xcode Command Line Tools (`xcode-select --install`). Build & install to `~/Applications/Explorer.app`:
 
     ./scripts/build-app.sh
+
+Make a release zip (universal, Apple silicon + Intel): `./scripts/make-release.sh 1.0.0`
 
 ## Windows behaviour
 - Tabs (Ctrl+T / Ctrl+W / Ctrl+Tab), Windows-style caption buttons, breadcrumb address bar

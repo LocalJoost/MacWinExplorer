@@ -1,12 +1,18 @@
 #!/bin/bash
-# Builds Explorer.app and installs it into ~/Applications
+# Builds Explorer.app and installs it into ~/Applications.
+# Environment: UNIVERSAL=1 builds for Apple silicon and Intel; NO_INSTALL=1 only builds build/Explorer.app;
+# VERSION=x.y.z sets the version shown in About.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swift build -c release
+VERSION="${VERSION:-1.0.0}"
+ARCHS=()
+if [ "${UNIVERSAL:-0}" = 1 ]; then ARCHS=(--arch arm64 --arch x86_64); fi
+swift build -c release ${ARCHS[@]+"${ARCHS[@]}"}
+BIN="$(swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --show-bin-path)"
 APP="build/Explorer.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/Explorer "$APP/Contents/MacOS/Explorer"
+cp "$BIN/Explorer" "$APP/Contents/MacOS/Explorer"
 if [ ! -f build/AppIcon.icns ]; then swift scripts/make-icon.swift build/AppIcon.iconset && iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns; fi
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -20,8 +26,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Explorer</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -38,6 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+if [ "${NO_INSTALL:-0}" = 1 ]; then echo "Built: $APP"; exit 0; fi
 mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/Explorer.app"
 cp -R "$APP" "$HOME/Applications/Explorer.app"
