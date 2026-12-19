@@ -284,7 +284,10 @@ final class ThisPCView: SelectableHostView {
             let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
             let rv = try? v.resourceValues(forKeys: keys)
             let total = Int64(rv?.volumeTotalCapacity ?? 0)
-            let free = rv?.volumeAvailableCapacityForImportantUsage ?? Int64(rv?.volumeAvailableCapacity ?? 0)
+            // Non-APFS volumes (exFAT, FAT32, HFS+, NTFS, SMB…) report 0 — not nil — for
+            // "important usage", so only trust it when positive and otherwise fall back.
+            let important = rv?.volumeAvailableCapacityForImportantUsage ?? 0
+            let free = important > 0 ? important : Int64(rv?.volumeAvailableCapacity ?? 0)
             let used = total > 0 ? Double(total - free) / Double(total) : 0
             let icon = NSWorkspace.shared.icon(forFile: v.path)
             let name = FileItem.displayName(for: v) + (v.path == "/" ? " (/)" : "")
