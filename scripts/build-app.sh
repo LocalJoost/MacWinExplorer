@@ -45,15 +45,23 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 if [ "${NO_INSTALL:-0}" = 1 ]; then echo "Built: $APP"; exit 0; fi
-mkdir -p "$HOME/Applications"
-rm -rf "$HOME/Applications/Explorer.app"
-cp -R "$APP" "$HOME/Applications/Explorer.app"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$HOME/Applications/Explorer.app" >/dev/null 2>&1 || true
-echo "Installed: $HOME/Applications/Explorer.app"
+if [ -z "${INSTALL_DIR:-}" ]; then
+  if [ -d "/Applications/Explorer.app" ] && [ -w "/Applications" ]; then
+    INSTALL_DIR="/Applications"
+  else
+    INSTALL_DIR="$HOME/Applications"
+  fi
+fi
+DEST="$INSTALL_DIR/Explorer.app"
+mkdir -p "$INSTALL_DIR"
+rm -rf "$DEST"
+cp -R "$APP" "$DEST"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST" >/dev/null 2>&1 || true
+echo "Installed: $DEST"
 # Restart the app if it is running, so the new build is what you get.
 if pgrep -f "Applications/Explorer.app/Contents/MacOS/Explorer" >/dev/null; then
   pkill -f "Applications/Explorer.app/Contents/MacOS/Explorer"
   for i in $(seq 1 20); do pgrep -f "Applications/Explorer.app/Contents/MacOS/Explorer" >/dev/null || break; sleep 0.2; done
-  open "$HOME/Applications/Explorer.app"
+  open "$DEST"
   echo "Restarted Explorer"
 fi
