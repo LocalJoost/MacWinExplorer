@@ -90,6 +90,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         newWindow(activeTab?.location ?? .home)
     }
 
+    @objc func showAbout(_ sender: Any?) {
+        let urlString = "https://github.com/LocalJoost/MacWinExplorer"
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let credits = NSAttributedString(
+            string: urlString,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .paragraphStyle: style,
+                .link: URL(string: urlString)!,
+            ]
+        )
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+
     // MARK: Menu
 
     private func buildMenu() {
@@ -97,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Explorer", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About Explorer", action: #selector(showAbout(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         let svc = NSMenuItem(title: "Services", action: nil, keyEquivalent: "")
         svc.submenu = NSMenu()
