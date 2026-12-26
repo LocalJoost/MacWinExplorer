@@ -56,6 +56,7 @@ final class AddressBar: NSView, NSTextFieldDelegate {
         switch loc {
         case .home: return [("Home", .home)]
         case .thisPC: return [("This PC", .thisPC)]
+        case .trash: return [("Recycle Bin", .trash)]
         case .search(let u, _):
             var s = segments(for: .folder(u))
             s.append(("Search Results", loc))
@@ -103,6 +104,7 @@ final class AddressBar: NSView, NSTextFieldDelegate {
         guard let loc else {
             m.add("Home", "house") { [weak self] in self?.delegate?.addressNavigate(.home) }
             m.add("This PC", "desktopcomputer") { [weak self] in self?.delegate?.addressNavigate(.thisPC) }
+            m.add("Recycle Bin", "trash") { [weak self] in self?.delegate?.addressNavigate(.trash) }
             m.sep()
             for p in Prefs.pinned {
                 let u = URL(fileURLWithPath: p)
