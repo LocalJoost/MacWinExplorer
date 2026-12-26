@@ -11,6 +11,8 @@ protocol BrowserDelegate: AnyObject {
     func isCut(_ item: FileItem) -> Bool
     var showExtensions: Bool { get }
     var isSearch: Bool { get }
+    var isTrash: Bool { get }
+    func originalLocation(for item: FileItem) -> String?
 }
 
 protocol BrowserView: AnyObject {
@@ -152,8 +154,9 @@ final class BrowserTableView: NSTableView {
     }
     override func mouseDown(with event: NSEvent) {
         let row = self.row(at: convert(event.locationInWindow, from: nil))
-        // Explorer: slow second click on a selected item's name starts rename
+        // Explorer: slow second click on a selected item's name starts rename (disabled in Recycle Bin)
         if row >= 0, event.clickCount == 1, selectedRowIndexes == [row], window?.firstResponder === self,
+           !(browser?.delegate?.isTrash ?? false),
            !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.shift) {
             let col = column(at: convert(event.locationInWindow, from: nil))
             if col == 0 { browser?.scheduleSlowClickRename(row: row) }
@@ -278,7 +281,12 @@ final class DetailsBrowser: NSObject, BrowserView, NSTableViewDataSource, NSTabl
     func display(_ items: [FileItem]) {
         let sel = Set(selectedItems.map(\.url))
         self.items = items
-        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("folder"))?.isHidden = !(delegate?.isSearch ?? false)
+        if let col = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("folder")) {
+            let isSearch = delegate?.isSearch ?? false
+            let isTrash = delegate?.isTrash ?? false
+            col.isHidden = !(isSearch || isTrash)
+            col.title = isTrash ? "Original Location" : SortKey.folder.title
+        }
         suppressSelectionCallback = true
         table.reloadData()
         select(sel, scroll: false)
@@ -382,7 +390,12 @@ final class DetailsBrowser: NSObject, BrowserView, NSTableViewDataSource, NSTabl
         case "size":
             cell.label.stringValue = it.size.map(Fmt.kb) ?? ""
             cell.label.alignment = .right
-        case "folder": cell.label.stringValue = it.url.deletingLastPathComponent().path
+        case "folder":
+            if delegate?.isTrash == true {
+                cell.label.stringValue = delegate?.originalLocation(for: it) ?? ""
+            } else {
+                cell.label.stringValue = it.url.deletingLastPathComponent().path
+            }
         default: cell.label.stringValue = ""
         }
         return cell

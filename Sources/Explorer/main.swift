@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = GitStatusCenter.shared
+        _ = TrashService.shared
         buildMenu()
         let cliPaths = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") && FileManager.default.fileExists(atPath: $0) }
         if !cliPaths.isEmpty { self.application(NSApp, open: cliPaths.map { URL(fileURLWithPath: $0) }) }
@@ -123,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item(file, "New Tab", #selector(ExplorerWindowController.newTab(_:)), "t")
         item(file, "New Folder", #selector(TabController.newFolder(_:)), "n", [.command, .shift])
         file.addItem(.separator())
+        item(file, "Eject", #selector(TabController.ejectSelected(_:)), "")
+        item(file, "Empty Recycle Bin...", #selector(TabController.emptyRecycleBin(_:)), "\u{8}", [.command, .shift])
+        file.addItem(.separator())
         item(file, "Open in Terminal", #selector(TabController.openTerminalHere(_:)), "")
         item(file, "Properties", #selector(TabController.showProperties(_:)), "i")
         file.addItem(.separator())
@@ -175,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         go.addItem(.separator())
         item(go, "Home", #selector(TabController.goHome(_:)), "h", [.command, .shift])
         item(go, "This PC", #selector(TabController.goThisPC(_:)), "c", [.command, .option])
+        item(go, "Recycle Bin", #selector(TabController.goTrash(_:)), "")
         let h = FileManager.default.homeDirectoryForCurrentUser
         for (n, k) in [("Desktop", "d"), ("Documents", "o"), ("Downloads", "l"), ("Pictures", ""), ("Music", ""), ("Movies", "")] {
             let i = go.addItem(withTitle: n, action: #selector(TabController.goFolder(_:)), keyEquivalent: k)

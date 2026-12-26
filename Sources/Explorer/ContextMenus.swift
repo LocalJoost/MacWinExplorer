@@ -4,12 +4,54 @@ extension TabController {
     @objc func undo(_ sender: Any?) { undoFileOp(sender) }
     @objc func redo(_ sender: Any?) { redoFileOp(sender) }
 
+    // MARK: - Right-click on Recycle Bin (Navigation Pane & items)
+
+    func trashNavMenu() -> NSMenu {
+        let m = NSMenu.make()
+        m.add("Open", "arrow.up.forward.square") { [weak self] in self?.navigate(to: .trash) }
+        m.add("Open in new tab", "plus.square.on.square") { [weak self] in self?.host?.addTab(.trash, activate: false) }
+        m.add("Open in new window", "macwindow.badge.plus") { (NSApp.delegate as? AppDelegate)?.newWindow(.trash) }
+        m.sep()
+        m.add("Empty Recycle Bin", "trash.slash", color: NSColor(hex: 0xC4402B), enabled: TrashService.shared.canEmpty) { [weak self] in
+            self?.emptyRecycleBin(nil)
+        }
+        m.sep()
+        m.add("Properties", "wrench.and.screwdriver") { PropertiesWindow.show([TrashService.shared.homeTrashURL]) }
+        return m
+    }
+
+    func trashItemMenu(_ sel: [FileItem]) -> NSMenu {
+        let m = NSMenu.make()
+        let urls = sel.map(\.url)
+        m.add("Restore", "arrow.uturn.backward.circle") { [weak self] in self?.restoreURLs(urls) }
+        m.sep()
+        m.add("Cut", "scissors") { [weak self] in self?.cut(nil) }
+        m.add("Copy", "doc.on.doc") { [weak self] in self?.copy(nil) }
+        m.add("Copy as path", "link") {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(sel.map { "\"\($0.path)\"" }.joined(separator: "\n"), forType: .string)
+        }
+        m.sep()
+        m.add("Delete permanently", "trash.slash", color: NSColor(hex: 0xC4402B)) { [weak self] in
+            self?.deleteURLsPermanently(urls)
+        }
+        m.sep()
+        m.add("Properties", "wrench.and.screwdriver") { PropertiesWindow.show(urls) }
+        return m
+    }
+
     // MARK: - Right-click on items
 
-    func itemMenu(_ sel: [FileItem], fromNav: Bool = false) -> NSMenu {
+    func itemMenu(_ sel: [FileItem], fromNav: Bool = false, allowNavDelete: Bool = false) -> NSMenu {
+        if location.isTrash && !fromNav { return trashItemMenu(sel) }
         let m = NSMenu.make()
         let single = sel.count == 1 ? sel[0] : nil
         let folders = sel.filter(\.isFolder)
+        let ejectableVolume: URL? = {
+            guard let f = single, VolumeOps.shared.isMountedVolume(f.url), VolumeOps.shared.isEjectable(f.url) else { return nil }
+            return f.url
+        }()
 
         m.add("Open", "arrow.up.forward.square") { [weak self] in
             if fromNav, let f = single { self?.navigate(to: .folder(f.url)) } else { self?.open(sel) }
@@ -17,6 +59,9 @@ extension TabController {
         if let f = single, f.isFolder {
             m.add("Open in new tab", "plus.square.on.square") { [weak self] in self?.open([f], newTab: true) }
             m.add("Open in new window", "macwindow.badge.plus") { [weak self] in self?.open([f], newWindow: true) }
+        }
+        if let vol = ejectableVolume {
+            m.add("Eject", "eject", enabled: !VolumeOps.shared.isEjecting(vol)) { [weak self] in self?.ejectVolume(vol) }
         }
         if let f = single, !f.isFolder {
             let ow = m.sub("Open with", "square.grid.2x2")
@@ -68,12 +113,24 @@ extension TabController {
             pb.clearContents()
             pb.setString(sel.map { "\"\($0.path)\"" }.joined(separator: "\n"), forType: .string)
         }
+        let urls = sel.map(\.url)
+        let canDelete = !urls.contains { VolumeOps.shared.isProtected($0) }
         if !fromNav {
             m.add("Create shortcut", "arrowshape.turn.up.right", enabled: single != nil) { [weak self] in
                 if let s = single, let u = FileOps.shared.createShortcut(s.url) { self?.reload(selecting: [u], scroll: true) }
             }
-            m.add("Delete", "trash") { [weak self] in self?.delete(nil) }
+            if canDelete {
+                m.add("Delete", "trash") { [weak self] in self?.trashURLs(urls) }
+                m.add("Delete permanently", "trash.slash", color: NSColor(hex: 0xC4402B)) { [weak self] in
+                    self?.deleteURLsPermanently(urls)
+                }
+            }
             m.add("Rename", "character.cursor.ibeam", enabled: single != nil) { [weak self] in self?.renameSelected(nil) }
+        } else if allowNavDelete, let f = single, canDelete {
+            m.add("Delete", "trash") { [weak self] in self?.trashURLs([f.url]) }
+            m.add("Delete permanently", "trash.slash", color: NSColor(hex: 0xC4402B)) { [weak self] in
+                self?.deleteURLsPermanently([f.url])
+            }
         }
         m.sep()
         m.add("Compress to ZIP file", "doc.zipper") { [weak self] in
@@ -114,6 +171,18 @@ extension TabController {
         let s = m.sub("Sort by", "arrow.up.arrow.down")
         fillSort(s)
         m.add("Refresh", "arrow.clockwise") { [weak self] in self?.refresh(nil) }
+        if location.isTrash {
+            m.sep()
+            m.add("Empty Recycle Bin", "trash.slash", color: NSColor(hex: 0xC4402B), enabled: TrashService.shared.canEmpty) { [weak self] in
+                self?.emptyRecycleBin(nil)
+            }
+            m.add("Restore all items", "arrow.uturn.backward.circle", enabled: !allItems.isEmpty && !trashPermissionDenied) { [weak self] in
+                self?.restoreSelectedOrAll(nil)
+            }
+            m.sep()
+            m.add("Properties", "wrench.and.screwdriver") { PropertiesWindow.show([TrashService.shared.homeTrashURL]) }
+            return m
+        }
         m.sep()
         m.add("Paste", "doc.on.clipboard", enabled: FileOps.shared.canPaste && currentFolder != nil) { [weak self] in self?.paste(nil) }
         if let u = FileOps.shared.undoName {
@@ -175,9 +244,10 @@ extension TabController {
     }
 
     func fillSort(_ m: NSMenu) {
-        let keys: [SortKey] = isSearch ? [.name, .date, .type, .size, .folder] : [.name, .date, .type, .size]
+        let keys: [SortKey] = (isSearch || isTrash) ? [.name, .date, .type, .size, .folder] : [.name, .date, .type, .size]
         for k in keys {
-            m.add(k.title, state: Prefs.sortKey == k) { Prefs.sortKey = k }
+            let title = (k == .folder && isTrash) ? "Original Location" : k.title
+            m.add(title, state: Prefs.sortKey == k) { Prefs.sortKey = k }
         }
         m.sep()
         m.add("Ascending", "arrow.up", state: Prefs.sortAscending) { Prefs.sortAscending = true }

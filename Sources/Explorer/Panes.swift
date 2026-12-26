@@ -433,6 +433,9 @@ final class RightPane: NSView {
             if let c = countOverride { row("Items", Fmt.items(c)) }
             if let d = first.modified { row("Date modified", Fmt.date.string(from: d)) }
             if let d = first.created { row("Date created", Fmt.date.string(from: d)) }
+            if let orig = TrashService.shared.originalParentPath(for: first.url) {
+                row("Original location", orig)
+            }
             row("Location", first.url.deletingLastPathComponent().path)
             if let repo = Git.repoRoot(for: first.url) {
                 let st = GitStatusCenter.shared.cached(repo)?.status(for: first.url, isDir: first.isFolder)
@@ -459,3 +462,72 @@ final class RightPane: NSView {
 }
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
+
+/// Displayed inside the Recycle Bin view when macOS TCC blocks direct reads of `~/.Trash`.
+final class TrashPermissionView: NSView {
+    var onOpenSettings: (() -> Void)?
+    var onEmptyViaFinder: (() -> Void)?
+    var onRetry: (() -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+
+        let icon = NSImageView()
+        icon.image = Theme.symbol("lock.shield", size: 36, color: Theme.secondaryText)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = Theme.label("Full Disk Access required to view Recycle Bin", font: NSFont.systemFont(ofSize: 15, weight: .semibold), color: Theme.text)
+        title.alignment = .center
+
+        let msg = Theme.label(
+            "macOS protects ~/.Trash from third-party file managers. Enable Full Disk Access for Explorer in System Settings (Privacy & Security ▸ Full Disk Access), then relaunch or click Retry. You can still empty the Recycle Bin via Finder.",
+            font: Theme.font,
+            color: Theme.secondaryText
+        )
+        msg.alignment = .center
+        msg.maximumNumberOfLines = 4
+        msg.lineBreakMode = .byWordWrapping
+        msg.preferredMaxLayoutWidth = 440
+
+        let openBtn = NSButton(title: "Open Full Disk Access Settings", target: self, action: #selector(openSettings))
+        openBtn.bezelStyle = .rounded
+        openBtn.controlSize = .regular
+
+        let emptyBtn = NSButton(title: "Empty Recycle Bin via Finder", target: self, action: #selector(emptyFinder))
+        emptyBtn.bezelStyle = .rounded
+
+        let retryBtn = NSButton(title: "Retry", target: self, action: #selector(retry))
+        retryBtn.bezelStyle = .rounded
+
+        let buttons = NSStackView(views: [openBtn, emptyBtn, retryBtn])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+
+        let stack = NSStackView(views: [icon, title, msg, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 10
+        stack.setCustomSpacing(16, after: msg)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -24),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.content.setFill()
+        bounds.fill()
+    }
+
+    @objc private func openSettings() { onOpenSettings?() }
+    @objc private func emptyFinder() { onEmptyViaFinder?() }
+    @objc private func retry() { onRetry?() }
+}
