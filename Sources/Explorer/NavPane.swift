@@ -1,17 +1,19 @@
 import AppKit
 
 final class NavNode {
-    enum Kind { case home, thisPC, folder, separator, pinned, volume }
+    enum Kind { case home, thisPC, trash, folder, separator, pinned, volume }
     let kind: Kind
     let title: String
     let url: URL?
+    let isEjectable: Bool
     var children: [NavNode]?
     weak var parent: NavNode?
 
-    init(_ kind: Kind, _ title: String, url: URL? = nil, children: [NavNode]? = nil) {
+    init(_ kind: Kind, _ title: String, url: URL? = nil, isEjectable: Bool = false, children: [NavNode]? = nil) {
         self.kind = kind
         self.title = title
         self.url = url?.standardizedFileURL
+        self.isEjectable = isEjectable
         self.children = children
         children?.forEach { $0.parent = self }
     }
@@ -20,6 +22,7 @@ final class NavNode {
         switch kind {
         case .home: return .home
         case .thisPC: return .thisPC
+        case .trash: return .trash
         case .separator: return nil
         default: return url.map { .folder($0) }
         }
@@ -29,6 +32,9 @@ final class NavNode {
         switch kind {
         case .home: return Theme.symbol("house.fill", size: 13, color: NSColor(hex: 0x3B82C4)) ?? Icons.folder(16)
         case .thisPC: return Theme.symbol("desktopcomputer", size: 13, color: NSColor(hex: 0x2A7FC9)) ?? Icons.folder(16)
+        case .trash:
+            let sym = TrashService.shared.hasItems == true ? "trash.fill" : "trash"
+            return Theme.symbol(sym, size: 13, color: NSColor(hex: 0x5B7DA8)) ?? Icons.folder(16)
         case .volume: return url.map { Icons.special(for: $0) } ?? Icons.folder(16)
         case .pinned, .folder: return url.map { Icons.special(for: $0) } ?? Icons.folder(16)
         case .separator: return NSImage()
@@ -51,6 +57,9 @@ protocol NavPaneDelegate: AnyObject {
     func navPaneMenu(for node: NavNode) -> NSMenu?
     func navPaneDrop(urls: [URL], into dir: URL, info: NSDraggingInfo) -> Bool
     func navPaneValidateDrop(urls: [URL], into dir: URL, info: NSDraggingInfo) -> NSDragOperation
+    func navPaneEject(_ url: URL)
+    func navPaneValidateTrashDrop(urls: [URL]) -> NSDragOperation
+    func navPaneTrashDrop(urls: [URL]) -> Bool
 }
 
 final class NavOutlineView: NSOutlineView {
@@ -79,8 +88,14 @@ final class NavPane: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
     let outline = NavOutlineView()
     private var roots: [NavNode] = []
     private var thisPC: NavNode!
+    private var trashNode: NavNode?
     private var programmatic = false
     var view: NSView { scroll }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
 
     override init() {
         super.init()
@@ -111,7 +126,13 @@ final class NavPane: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         scroll.borderType = .noBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
         rebuild()
-        NotificationCenter.default.addObserver(self, selector: #selector(rebuild), name: .pinsChanged, object: nil)
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(rebuild), name: .pinsChanged, object: nil)
+        nc.addObserver(self, selector: #selector(refreshTrashNode), name: .trashStateUpdated, object: nil)
+        nc.addObserver(self, selector: #selector(refreshTrashNode), name: .trashChanged, object: nil)
+        nc.addObserver(self, selector: #selector(refreshVolumeRows), name: .volumeWillEject, object: nil)
+        nc.addObserver(self, selector: #selector(refreshVolumeRows), name: .volumeEjectFailed, object: nil)
+        nc.addObserver(self, selector: #selector(rebuild), name: .volumeDidEject, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rebuild), name: NSWorkspace.didMountNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rebuild), name: NSWorkspace.didUnmountNotification, object: nil)
     }
@@ -142,14 +163,43 @@ final class NavPane: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
             NavNode(.folder, u == FileManager.default.homeDirectoryForCurrentUser ? NSUserName() : u.lastPathComponent, url: u)
         }
         for v in NavPane.volumes() {
-            pcChildren.append(NavNode(.volume, FileItem.displayName(for: v) + (v.path == "/" ? " (/)" : ""), url: v))
+            pcChildren.append(NavNode(
+                .volume,
+                FileItem.displayName(for: v) + (v.path == "/" ? " (/)" : ""),
+                url: v,
+                isEjectable: VolumeOps.shared.isEjectable(v)
+            ))
         }
         thisPC = NavNode(.thisPC, "This PC", children: pcChildren)
         r.append(thisPC)
+        r.append(NavNode(.separator, ""))
+        let tn = NavNode(.trash, "Recycle Bin")
+        trashNode = tn
+        r.append(tn)
         roots = r
         outline.reloadData()
         outline.expandItem(thisPC)
         restoreExpanded(expanded, in: roots)
+    }
+
+    @objc private func refreshTrashNode() {
+        guard let tn = trashNode else { return }
+        let row = outline.row(forItem: tn)
+        if row >= 0 {
+            outline.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
+        }
+    }
+
+    @objc private func refreshVolumeRows() {
+        guard let children = thisPC?.children else { return }
+        var rows = IndexSet()
+        for n in children where n.kind == .volume {
+            let r = outline.row(forItem: n)
+            if r >= 0 { rows.insert(r) }
+        }
+        if !rows.isEmpty {
+            outline.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+        }
     }
 
     private func expandedURLs() -> Set<String> {
@@ -229,19 +279,39 @@ final class NavPane: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         let cell = (outlineView.makeView(withIdentifier: id, owner: nil) as? NavCellView) ?? { let c = NavCellView(); c.identifier = id; return c }()
         cell.label.stringValue = n.title
         cell.iconView.image = n.icon
-        cell.pin.isHidden = n.kind != .pinned
+        let showPin = n.kind == .pinned
+        let showEject = n.kind == .volume && n.isEjectable
+        cell.pin.isHidden = !showPin
+        cell.ejectBtn.isHidden = !showEject
+        if showEject, let u = n.url {
+            cell.ejectBtn.isEnabled = !VolumeOps.shared.isEjecting(u)
+            cell.ejectBtn.action = { [weak self] in self?.delegate?.navPaneEject(u) }
+        } else {
+            cell.ejectBtn.action = nil
+        }
+        cell.setHasTrailingAccessory(showPin || showEject)
         return cell
     }
     func outlineViewItemDidExpand(_ notification: Notification) {}
 
-    // Drag & drop onto folders
+    // Drag & drop onto folders and Recycle Bin
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-        guard let n = item as? NavNode, let u = n.url, index == NSOutlineViewDropOnItemIndex else { return [] }
-        return delegate?.navPaneValidateDrop(urls: fileURLs(from: info.draggingPasteboard), into: u, info: info) ?? []
+        guard let n = item as? NavNode, index == NSOutlineViewDropOnItemIndex else { return [] }
+        let urls = fileURLs(from: info.draggingPasteboard)
+        if n.kind == .trash {
+            return delegate?.navPaneValidateTrashDrop(urls: urls) ?? []
+        }
+        guard let u = n.url else { return [] }
+        return delegate?.navPaneValidateDrop(urls: urls, into: u, info: info) ?? []
     }
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-        guard let n = item as? NavNode, let u = n.url else { return false }
-        return delegate?.navPaneDrop(urls: fileURLs(from: info.draggingPasteboard), into: u, info: info) ?? false
+        guard let n = item as? NavNode else { return false }
+        let urls = fileURLs(from: info.draggingPasteboard)
+        if n.kind == .trash {
+            return delegate?.navPaneTrashDrop(urls: urls) ?? false
+        }
+        guard let u = n.url else { return false }
+        return delegate?.navPaneDrop(urls: urls, into: u, info: info) ?? false
     }
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
         guard let n = item as? NavNode, n.kind == .folder || n.kind == .pinned, let u = n.url else { return nil }
@@ -253,6 +323,8 @@ final class NavCellView: NSTableCellView {
     let iconView = NSImageView()
     let label = NSTextField(labelWithString: "")
     let pin = NSImageView()
+    let ejectBtn = HoverButton(symbol: "eject.fill", size: 10, tooltip: "Eject")
+    private var labelTrailing: NSLayoutConstraint!
     init() {
         super.init(frame: .zero)
         iconView.imageScaling = .scaleProportionallyUpOrDown
@@ -261,9 +333,13 @@ final class NavCellView: NSTableCellView {
         label.lineBreakMode = .byTruncatingTail
         pin.image = Theme.symbol("pin", size: 10)
         pin.contentTintColor = Theme.secondaryText
-        for v in [iconView, label, pin] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        ejectBtn.fixedSize = NSSize(width: 20, height: 20)
+        ejectBtn.cornerRadius = 4
+        ejectBtn.isHidden = true
+        for v in [iconView, label, pin, ejectBtn] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
         textField = label
         imageView = iconView
+        labelTrailing = label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -271,12 +347,18 @@ final class NavCellView: NSTableCellView {
             iconView.heightAnchor.constraint(equalToConstant: 16),
             label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: pin.leadingAnchor, constant: -4),
+            labelTrailing,
             pin.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             pin.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ejectBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            ejectBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    func setHasTrailingAccessory(_ hasAccessory: Bool) {
+        labelTrailing.constant = hasAccessory ? -30 : -8
+    }
 }
 
 final class SeparatorRow: NSView {

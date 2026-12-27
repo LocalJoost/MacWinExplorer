@@ -8,6 +8,7 @@ import CoreServices
 enum Location: Equatable {
     case home
     case thisPC
+    case trash
     case folder(URL)
     case search(URL, String)
 
@@ -18,10 +19,14 @@ enum Location: Equatable {
         }
     }
 
+    var isTrash: Bool { self == .trash }
+    var usesBrowser: Bool { folderURL != nil || self == .trash }
+
     var title: String {
         switch self {
         case .home: return "Home"
         case .thisPC: return "This PC"
+        case .trash: return "Recycle Bin"
         case .folder(let u): return FileItem.displayName(for: u)
         case .search(let u, let q): return "\(q) - Search Results in \(FileItem.displayName(for: u))"
         }
@@ -29,7 +34,7 @@ enum Location: Equatable {
 
     static func == (a: Location, b: Location) -> Bool {
         switch (a, b) {
-        case (.home, .home), (.thisPC, .thisPC): return true
+        case (.home, .home), (.thisPC, .thisPC), (.trash, .trash): return true
         case (.folder(let x), .folder(let y)): return x.standardizedFileURL.path == y.standardizedFileURL.path
         case (.search(let x, let q1), .search(let y, let q2)): return x.path == y.path && q1 == q2
         default: return false
@@ -218,6 +223,11 @@ extension Notification.Name {
     static let gitRepoChanged = Notification.Name("ExplorerGitRepoChanged")
     static let pinsChanged = Notification.Name("ExplorerPinsChanged")
     static let clipboardChanged = Notification.Name("ExplorerClipboardChanged")
+    static let trashChanged = Notification.Name("ExplorerTrashChanged")
+    static let trashStateUpdated = Notification.Name("ExplorerTrashStateUpdated")
+    static let volumeWillEject = Notification.Name("ExplorerVolumeWillEject")
+    static let volumeDidEject = Notification.Name("ExplorerVolumeDidEject")
+    static let volumeEjectFailed = Notification.Name("ExplorerVolumeEjectFailed")
 }
 
 enum Prefs {

@@ -7,14 +7,18 @@ final class FileOps {
 
     // MARK: Undo
 
-    struct UndoEntry { let name: String; let undo: () -> Void; let redo: (() -> Void)? }
+    struct UndoEntry { let name: String; let isTrashUndo: Bool; let undo: () -> Void; let redo: (() -> Void)? }
     private(set) var undoStack: [UndoEntry] = []
     private(set) var redoStack: [UndoEntry] = []
 
-    func record(_ name: String, undo: @escaping () -> Void, redo: (() -> Void)? = nil) {
-        undoStack.append(UndoEntry(name: name, undo: undo, redo: redo))
+    func record(_ name: String, isTrashUndo: Bool = false, undo: @escaping () -> Void, redo: (() -> Void)? = nil) {
+        undoStack.append(UndoEntry(name: name, isTrashUndo: isTrashUndo, undo: undo, redo: redo))
         if undoStack.count > 50 { undoStack.removeFirst() }
         redoStack.removeAll()
+    }
+    func clearTrashUndoEntries() {
+        undoStack.removeAll { $0.isTrashUndo }
+        redoStack.removeAll { $0.isTrashUndo }
     }
     var undoName: String? { undoStack.last?.name }
     var redoName: String? { redoStack.last?.name }
@@ -178,6 +182,40 @@ final class FileOps {
         }
     }
 
+    func restoreMoves(_ rawPairs: [(src: URL, dst: URL)], window: NSWindow?, completion: @escaping ([URL]) -> Void = { _ in }) {
+        var pairs: [(URL, URL)] = []
+        var conflicts: [(URL, URL)] = []
+        for (rawSrc, rawDst) in rawPairs {
+            let src = rawSrc.standardizedFileURL
+            let dst = rawDst.standardizedFileURL
+            if fm.fileExists(atPath: dst.path) { conflicts.append((src, dst)) } else { pairs.append((src, dst)) }
+        }
+        var replaced: [URL] = []
+        if !conflicts.isEmpty {
+            let sampleDest = conflicts[0].1.deletingLastPathComponent()
+            switch askConflict(count: conflicts.count, sample: conflicts[0].1.lastPathComponent, dest: sampleDest, window: window) {
+            case .cancel: completion([]); return
+            case .skip: break
+            case .replace:
+                pairs += conflicts
+                replaced = conflicts.map(\.1)
+            case .keepBoth:
+                pairs += conflicts.map { (src, dst) in
+                    let isDir = src.isDirectoryOnDisk && !NSWorkspace.shared.isFilePackage(atPath: src.path)
+                    let ext = isDir ? "" : dst.pathExtension
+                    let base = isDir ? dst.lastPathComponent : dst.deletingPathExtension().lastPathComponent
+                    let unique = uniqueName(in: dst.deletingLastPathComponent(), base: base, ext: ext, firstSuffix: " (2)") { " (\($0 + 1))" }
+                    return (src, unique)
+                }
+            }
+        }
+        guard !pairs.isEmpty else { completion([]); return }
+        let p = Plan(pairs: pairs, replaced: replaced)
+        execute(p, verb: "Restoring", window: window, op: { src, dst in try self.fm.moveItem(at: src, to: dst) }) { done in
+            completion(done.map(\.0))
+        }
+    }
+
     private func execute(_ plan: Plan, verb: String, window: NSWindow?, op: @escaping (URL, URL) throws -> Void, completion: @escaping ([(URL, URL)]) -> Void) {
         let progress = OperationProgress(title: "\(verb) \(Fmt.items(plan.pairs.count))", total: plan.pairs.count)
         let showTimer = DispatchWorkItem { progress.show() }
@@ -185,7 +223,12 @@ final class FileOps {
         DispatchQueue.global(qos: .userInitiated).async {
             var done: [(URL, URL)] = []
             var errors: [String] = []
-            for r in plan.replaced { try? self.fm.trashItem(at: r, resultingItemURL: nil) }
+            for r in plan.replaced {
+                var res: NSURL?
+                if (try? self.fm.trashItem(at: r, resultingItemURL: &res)) != nil, let t = res as URL? {
+                    TrashService.shared.recordOrigin(trashed: t, original: r)
+                }
+            }
             for (i, (s, d)) in plan.pairs.enumerated() {
                 if progress.cancelled { break }
                 DispatchQueue.main.async { progress.update(i, name: s.lastPathComponent, dest: d.deletingLastPathComponent().lastPathComponent) }
@@ -195,8 +238,14 @@ final class FileOps {
                 showTimer.cancel()
                 progress.close()
                 if !errors.isEmpty {
+                    let past: String
+                    switch verb {
+                    case "Copying": past = "copied"
+                    case "Restoring": past = "restored"
+                    default: past = "moved"
+                    }
                     let a = NSAlert()
-                    a.messageText = "Some items could not be \(verb == "Copying" ? "copied" : "moved")"
+                    a.messageText = "Some items could not be \(past)"
                     a.informativeText = errors.prefix(10).joined(separator: "\n")
                     a.alertStyle = .warning
                     a.runModal()
@@ -209,21 +258,33 @@ final class FileOps {
     // MARK: Delete
 
     func trash(_ urls: [URL], window: NSWindow?, completion: @escaping () -> Void = {}) {
+        guard !urls.isEmpty else { completion(); return }
         var done: [(URL, URL)] = []
         var errors: [String] = []
         for u in urls {
             var res: NSURL?
             do {
                 try fm.trashItem(at: u, resultingItemURL: &res)
-                if let r = res as URL? { done.append((u, r)) }
+                if let r = res as URL? {
+                    done.append((u, r))
+                    TrashService.shared.recordOrigin(trashed: r, original: u)
+                }
             } catch { errors.append("\(u.lastPathComponent): \(error.localizedDescription)") }
         }
         if !done.isEmpty {
-            record("Undo Delete", undo: { for (orig, t) in done { try? self.fm.moveItem(at: t, to: orig) } })
+            record("Undo Delete", isTrashUndo: true, undo: {
+                for (orig, t) in done {
+                    if (try? self.fm.moveItem(at: t, to: orig)) != nil {
+                        TrashService.shared.removeOrigins(for: [t])
+                    }
+                }
+                TrashService.shared.refreshState(forceNotify: true)
+            })
+            TrashService.shared.refreshState(forceNotify: true)
         }
         if !errors.isEmpty {
             let a = NSAlert()
-            a.messageText = "Could not move to Trash"
+            a.messageText = "Could not move to Recycle Bin"
             a.informativeText = errors.joined(separator: "\n")
             a.runModal()
         }
@@ -231,26 +292,62 @@ final class FileOps {
     }
 
     func deletePermanently(_ urls: [URL], window: NSWindow?, completion: @escaping () -> Void = {}) {
+        guard !urls.isEmpty else { completion(); return }
         let a = NSAlert()
         a.alertStyle = .warning
         if urls.count == 1 {
-            a.messageText = "Delete File"
-            a.informativeText = "Are you sure you want to permanently delete \"\(urls[0].lastPathComponent)\"?"
+            let u = urls[0]
+            let isFolder = u.isDirectoryOnDisk && !NSWorkspace.shared.isFilePackage(atPath: u.path)
+            a.messageText = isFolder ? "Delete Folder" : "Delete File"
+            a.informativeText = isFolder
+                ? "Are you sure you want to permanently delete the folder \"\(u.lastPathComponent)\" and all of its contents?\n\nYou can't undo this action."
+                : "Are you sure you want to permanently delete \"\(u.lastPathComponent)\"?\n\nYou can't undo this action."
         } else {
             a.messageText = "Delete Multiple Items"
-            a.informativeText = "Are you sure you want to permanently delete these \(urls.count) items?"
+            a.informativeText = "Are you sure you want to permanently delete these \(urls.count) items?\n\nYou can't undo this action."
         }
-        a.addButton(withTitle: "Yes")
-        a.addButton(withTitle: "No")
+        let delBtn = a.addButton(withTitle: "Delete")
+        delBtn.hasDestructiveAction = true
+        a.addButton(withTitle: "Cancel")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        var errors: [String] = []
-        for u in urls {
-            do { try fm.removeItem(at: u) } catch { errors.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+
+        let progress = OperationProgress(title: "Deleting \(Fmt.items(urls.count))", total: urls.count)
+        let showTimer = DispatchWorkItem { progress.show() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: showTimer)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var removed: [URL] = []
+            var errors: [String] = []
+            for (i, u) in urls.enumerated() {
+                if progress.cancelled { break }
+                DispatchQueue.main.async { progress.update(i, name: u.lastPathComponent, dest: "") }
+                do {
+                    try self.fm.removeItem(at: u)
+                    removed.append(u)
+                } catch {
+                    errors.append("\(u.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            DispatchQueue.main.async {
+                showTimer.cancel()
+                progress.close()
+                if !removed.isEmpty {
+                    let anyInTrash = removed.contains { TrashService.shared.isInsideTrash($0) }
+                    if anyInTrash {
+                        TrashService.shared.removeOrigins(for: removed)
+                        TrashService.shared.refreshState(forceNotify: true)
+                    }
+                }
+                if !errors.isEmpty {
+                    let e = NSAlert()
+                    e.alertStyle = .warning
+                    e.messageText = "Some items could not be deleted"
+                    e.informativeText = errors.prefix(10).joined(separator: "\n")
+                    e.runModal()
+                }
+                completion()
+            }
         }
-        if !errors.isEmpty {
-            let e = NSAlert(); e.messageText = "Some items could not be deleted"; e.informativeText = errors.joined(separator: "\n"); e.runModal()
-        }
-        completion()
     }
 
     // MARK: Rename / create
@@ -387,9 +484,10 @@ final class OperationProgress {
         panel = p
     }
 
-    func update(_ i: Int, name: String, dest: String) {
+    func update(_ i: Int, total: Int? = nil, name: String, dest: String) {
+        if let total { bar.maxValue = Double(max(1, total)) }
         bar.doubleValue = Double(i)
-        sub.stringValue = "\(name) → \(dest)"
+        sub.stringValue = dest.isEmpty ? name : "\(name) → \(dest)"
     }
 
     func close() { panel?.close(); panel = nil }

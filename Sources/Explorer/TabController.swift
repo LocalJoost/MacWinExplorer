@@ -17,6 +17,8 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     let searchField = NSSearchField()
     let commandBar = ColorView(Theme.chrome)
     private var cmd: [String: HoverButton] = [:]
+    private var cmdTrashSep: NSView?
+    private var cmdNewSep: NSView?
     private let split = NSSplitView()
     let nav = NavPane()
     private let center = NSView()
@@ -33,9 +35,17 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     private(set) lazy var icons = IconsBrowser(delegate: self)
     private(set) lazy var home = HomeView(tab: self)
     private(set) lazy var thisPC = ThisPCView(tab: self)
+    private(set) lazy var trashPermissionView: TrashPermissionView = {
+        let v = TrashPermissionView()
+        v.onOpenSettings = { TrashService.shared.openFullDiskAccessSettings() }
+        v.onEmptyViaFinder = { [weak self] in self?.emptyRecycleBin(nil) }
+        v.onRetry = { [weak self] in self?.reloadTrash() }
+        return v
+    }()
+    private(set) var trashPermissionDenied = false
     private var currentContent: NSView?
     var browser: BrowserView? {
-        guard location.folderURL != nil else { return nil }
+        guard location.usesBrowser, !(location.isTrash && trashPermissionDenied) else { return nil }
         return Prefs.viewMode == .details ? details : icons
     }
 
@@ -49,12 +59,16 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     private var reloadDebounce: DispatchWorkItem?
     private var loadGeneration = 0
     private var observers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var lastError: String?
 
     var tabIcon: NSImage {
         switch location {
         case .home: return Theme.symbol("house.fill", size: 12, color: NSColor(hex: 0x3B82C4)) ?? Icons.folder(16)
         case .thisPC: return Theme.symbol("desktopcomputer", size: 12, color: NSColor(hex: 0x2A7FC9)) ?? Icons.folder(16)
+        case .trash:
+            let sym = TrashService.shared.hasItems == true ? "trash.fill" : "trash"
+            return Theme.symbol(sym, size: 12, color: NSColor(hex: 0x5B7DA8)) ?? Icons.folder(16)
         case .search: return Theme.symbol("magnifyingglass", size: 12) ?? Icons.folder(16)
         case .folder(let u): return Icons.special(for: u, size: 16)
         }
@@ -175,6 +189,47 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         observers.append(nc.addObserver(forName: .clipboardChanged, object: nil, queue: .main) { [weak self] _ in
             self?.browser?.refreshDecorations(); self?.updateCommandBar()
         })
+        observers.append(nc.addObserver(forName: .trashChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if self.location.isTrash { self.reloadTrash() } else { self.updateCommandBar() }
+        })
+        observers.append(nc.addObserver(forName: .trashStateUpdated, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if self.location.isTrash { self.host?.titleChanged() }
+            self.updateCommandBar()
+        })
+        observers.append(nc.addObserver(forName: .volumeWillEject, object: nil, queue: .main) { [weak self] n in
+            guard let self, let vol = n.object as? URL, let cur = self.location.folderURL else { return }
+            if cur.standardizedFileURL.path == vol.standardizedFileURL.path || vol.isAncestor(of: cur) {
+                self.watcher = nil
+            }
+        })
+        observers.append(nc.addObserver(forName: .volumeEjectFailed, object: nil, queue: .main) { [weak self] n in
+            guard let self, let vol = n.object as? URL, let cur = self.location.folderURL else { return }
+            if cur.standardizedFileURL.path == vol.standardizedFileURL.path || vol.isAncestor(of: cur) {
+                self.setupWatcher()
+            }
+        })
+
+        let wnc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(wnc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if self.location == .thisPC { self.thisPC.reload() }
+            else if self.location.isTrash { self.reloadTrash() }
+        })
+        workspaceObservers.append(wnc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self else { return }
+            let vol = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+            if self.location == .thisPC {
+                self.thisPC.reload()
+            } else if let vol, let cur = self.location.folderURL,
+                      (cur.standardizedFileURL.path == vol.standardizedFileURL.path || vol.isAncestor(of: cur)) {
+                self.navigate(to: .thisPC, record: false)
+            } else if self.location.isTrash {
+                self.reloadTrash()
+            }
+        })
+
         applyPanes()
         navigate(to: location, record: false)
     }
@@ -205,7 +260,13 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
             v.heightAnchor.constraint(equalToConstant: 22).isActive = true
             return v
         }
+        let emptyTrash = btn("emptyTrash", "trash.slash", "Empty Recycle Bin", tip: "Empty Recycle Bin (Shift+Cmd+Backspace)") { [weak self] in self?.emptyRecycleBin(nil) }
+        let restore = btn("restore", "arrow.uturn.backward.circle", "Restore all", tip: "Restore selected items (or all items)") { [weak self] in self?.restoreSelectedOrAll(nil) }
+        let sTrash = sep()
+        cmdTrashSep = sTrash
         let newB = btn("new", "plus.circle", "New", tip: "Create a new item in the current location.", chevron: true, menu: { [weak self] in self?.newMenu() })
+        let sNew = sep()
+        cmdNewSep = sNew
         let cut = btn("cut", "scissors", tip: "Cut (Ctrl+X)") { [weak self] in self?.cut(nil) }
         let copy = btn("copy", "doc.on.doc", tip: "Copy (Ctrl+C)") { [weak self] in self?.copy(nil) }
         let paste = btn("paste", "doc.on.clipboard", tip: "Paste (Ctrl+V)") { [weak self] in self?.paste(nil) }
@@ -216,7 +277,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         let viewB = btn("view", "rectangle.grid.1x2", "View", tip: "Layout and view options", chevron: true, menu: { [weak self] in self?.viewMenu() })
         let filter = btn("filter", "line.3.horizontal.decrease", "Filter", tip: "Filter items", chevron: true, menu: { [weak self] in self?.filterMenu() })
         let more = btn("more", "ellipsis", tip: "See more", menu: { [weak self] in self?.moreMenu() })
-        let left = NSStackView(views: [newB, sep(), cut, copy, paste, rename, share, del, sep(), sort, viewB, filter, sep(), more])
+        let left = NSStackView(views: [emptyTrash, restore, sTrash, newB, sNew, cut, copy, paste, rename, share, del, sep(), sort, viewB, filter, sep(), more])
         left.spacing = 4
         left.translatesAutoresizingMaskIntoConstraints = false
         let detailsB = btn("details", "sidebar.right", "Details", tip: "Show or hide the details pane (Alt+Shift+P)") { [weak self] in self?.toggleDetailsPane(nil) }
@@ -301,6 +362,8 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         searchOp?.cancel()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = []
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers = []
     }
 
     // MARK: - Navigation
@@ -326,6 +389,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
             if searchField.stringValue != "" && !searchField.currentEditorIsActive { searchField.stringValue = "" }
         }
         filterExt = nil
+        trashPermissionDenied = false
         location = loc
         loadGeneration += 1
         allItems = []
@@ -342,6 +406,9 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         switch loc {
         case .home: home.reload()
         case .thisPC: thisPC.reload()
+        case .trash:
+            reloadTrash(selecting: select.map { [$0] } ?? [], scroll: true)
+            DispatchQueue.main.async { self.browser?.focus() }
         case .folder(let u):
             repoRoot = Git.repoRoot(for: u)
             reload(selecting: select.map { [$0] } ?? [], scroll: true)
@@ -357,6 +424,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         switch location {
         case .home: v = home.view
         case .thisPC: v = thisPC.view
+        case .trash where trashPermissionDenied: v = trashPermissionView
         default:
             if Prefs.viewMode == .details { details.applyPrefs(); v = details.view } else { icons.mode = Prefs.viewMode; v = icons.view }
         }
@@ -405,6 +473,10 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     }
 
     func reload(selecting: [URL] = [], scroll: Bool = false) {
+        if case .trash = location {
+            reloadTrash(selecting: selecting, scroll: scroll)
+            return
+        }
         guard case .folder(let dir) = location else {
             if case .home = location { home.reload() }
             if case .thisPC = location { thisPC.reload() }
@@ -430,13 +502,58 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         }
     }
 
+    func reloadTrash(selecting: [URL] = [], scroll: Bool = false) {
+        guard location.isTrash else { return }
+        let gen = loadGeneration
+        TrashService.shared.listItems { [weak self] result in
+            guard let self, gen == self.loadGeneration, self.location.isTrash else { return }
+            switch result {
+            case .ok(let list):
+                self.trashPermissionDenied = false
+                self.lastError = nil
+                self.showContent()
+                self.allItems = list
+                self.applySortAndDisplay()
+                if !selecting.isEmpty { self.browser?.select(Set(selecting.map(\.standardizedFileURL)), scroll: scroll) }
+            case .permissionDenied:
+                self.trashPermissionDenied = true
+                self.lastError = nil
+                self.allItems = []
+                self.items = []
+                self.showContent()
+                self.emptyLabel.isHidden = true
+            case .error(let msg):
+                self.trashPermissionDenied = false
+                self.lastError = msg
+                self.allItems = []
+                self.showContent()
+                self.applySortAndDisplay()
+            }
+            self.address.set(location: self.location, icon: self.tabIcon)
+            self.host?.titleChanged()
+            self.updateChrome()
+        }
+    }
+
     func applySortAndDisplay() {
         var list = allItems
         if let f = filterExt { list = list.filter { f == "folder" ? $0.isFolder : $0.ext.lowercased() == f } }
         items = sortItems(list)
         browser?.display(items)
-        emptyLabel.stringValue = lastError ?? (location.folderURL != nil && searchOp != nil ? "Searching..." : (isSearch ? "No items match your search." : "This folder is empty."))
-        emptyLabel.isHidden = !(items.isEmpty && location.folderURL != nil)
+        let emptyText: String
+        if let e = lastError {
+            emptyText = e
+        } else if location.isTrash {
+            emptyText = "Recycle Bin is empty."
+        } else if location.folderURL != nil && searchOp != nil {
+            emptyText = "Searching..."
+        } else if isSearch {
+            emptyText = "No items match your search."
+        } else {
+            emptyText = "This folder is empty."
+        }
+        emptyLabel.stringValue = emptyText
+        emptyLabel.isHidden = !(items.isEmpty && location.usesBrowser && !(location.isTrash && trashPermissionDenied))
         if let e = lastError, !e.isEmpty { emptyLabel.isHidden = false }
         updateStatusBar()
     }
@@ -444,6 +561,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     private func sortItems(_ list: [FileItem]) -> [FileItem] {
         let key = Prefs.sortKey
         let asc = Prefs.sortAscending
+        let inTrash = location.isTrash
         return list.sorted { a, b in
             if a.isFolder != b.isFolder { return asc ? a.isFolder : !a.isFolder }
             var r: ComparisonResult
@@ -452,7 +570,12 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
             case .date: r = (a.modified ?? .distantPast).compare(b.modified ?? .distantPast)
             case .type: r = a.typeName.localizedStandardCompare(b.typeName)
             case .size: r = (a.size ?? -1) == (b.size ?? -1) ? .orderedSame : ((a.size ?? -1) < (b.size ?? -1) ? .orderedAscending : .orderedDescending)
-            case .folder: r = a.url.deletingLastPathComponent().path.localizedStandardCompare(b.url.deletingLastPathComponent().path)
+            case .folder:
+                if inTrash {
+                    r = (originalLocation(for: a) ?? "").localizedStandardCompare(originalLocation(for: b) ?? "")
+                } else {
+                    r = a.url.deletingLastPathComponent().path.localizedStandardCompare(b.url.deletingLastPathComponent().path)
+                }
             }
             if r == .orderedSame { r = a.name.localizedStandardCompare(b.name) }
             return asc ? r == .orderedAscending : r == .orderedDescending
@@ -568,26 +691,54 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
 
     func updateCommandBar() {
         let sel = selectedItems
-        let inFolder = location.folderURL != nil
+        let inTrash = location.isTrash
+        let inBrowser = location.usesBrowser && !(inTrash && trashPermissionDenied)
+        let deletable = !deletableURLs(from: sel.map(\.url)).isEmpty
+
+        cmd["emptyTrash"]?.isHidden = !inTrash
+        cmd["restore"]?.isHidden = !inTrash
+        cmdTrashSep?.isHidden = !inTrash
+
+        cmd["new"]?.isHidden = inTrash
+        cmdNewSep?.isHidden = inTrash
+        cmd["paste"]?.isHidden = inTrash
+        cmd["rename"]?.isHidden = inTrash
+        cmd["share"]?.isHidden = inTrash
+
+        if inTrash {
+            cmd["emptyTrash"]?.isEnabled = TrashService.shared.canEmpty
+            let restoreTitle = sel.isEmpty ? "Restore all" : (sel.count == 1 ? "Restore" : "Restore (\(sel.count))")
+            cmd["restore"]?.title = restoreTitle
+            cmd["restore"]?.isEnabled = !allItems.isEmpty && !trashPermissionDenied
+            cmd["delete"]?.toolTip = "Delete permanently (Delete)"
+        } else {
+            cmd["delete"]?.toolTip = "Delete (Delete)"
+        }
+
         cmd["new"]?.isEnabled = currentFolder != nil
-        cmd["cut"]?.isEnabled = !sel.isEmpty
+        cmd["cut"]?.isEnabled = !sel.isEmpty && inBrowser
         cmd["copy"]?.isEnabled = !sel.isEmpty
         cmd["paste"]?.isEnabled = currentFolder != nil && FileOps.shared.canPaste
-        cmd["rename"]?.isEnabled = sel.count == 1 && !isSearch || sel.count == 1
-        cmd["share"]?.isEnabled = !sel.isEmpty
-        cmd["delete"]?.isEnabled = !sel.isEmpty
-        cmd["sort"]?.isEnabled = inFolder
-        cmd["filter"]?.isEnabled = inFolder
+        cmd["rename"]?.isEnabled = sel.count == 1 && !inTrash && location.folderURL != nil
+        cmd["share"]?.isEnabled = !sel.isEmpty && !inTrash
+        cmd["delete"]?.isEnabled = inBrowser && deletable
+        cmd["sort"]?.isEnabled = inBrowser
+        cmd["filter"]?.isEnabled = inBrowser
         cmd["filter"]?.isToggled = filterExt != nil
     }
 
     func updateStatusBar() {
-        guard location.folderURL != nil else {
+        guard location.usesBrowser else {
             switch location {
             case .thisPC: statusLeft.stringValue = Fmt.items(thisPC.itemCount)
             case .home: statusLeft.stringValue = Fmt.items(home.itemCount)
             default: statusLeft.stringValue = ""
             }
+            statusRight.stringValue = ""
+            return
+        }
+        if location.isTrash && trashPermissionDenied {
+            statusLeft.stringValue = "Full Disk Access required"
             statusRight.stringValue = ""
             return
         }
@@ -621,10 +772,12 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     private func prefsChanged() {
         applyPanes()
         nav.outline.reloadData()
-        if location.folderURL != nil {
+        if location.usesBrowser {
             let sel = Set(selectedItems.map(\.url))
             showContent()
-            if case .folder = location { reload(selecting: Array(sel)) } else { applySortAndDisplay() }
+            if case .folder = location { reload(selecting: Array(sel)) }
+            else if case .trash = location { reloadTrash(selecting: Array(sel)) }
+            else { applySortAndDisplay() }
             browser?.select(sel, scroll: false)
         } else {
             if case .home = location { home.reload() } else { thisPC.reload() }
@@ -635,6 +788,8 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     // MARK: - Helpers
 
     var currentFolder: URL? { if case .folder(let u) = location { return u }; return nil }
+    var isTrash: Bool { location.isTrash }
+    func originalLocation(for item: FileItem) -> String? { TrashService.shared.originalParentPath(for: item.url) }
     var selectedItems: [FileItem] {
         switch location {
         case .home: return home.selectedItems
@@ -647,7 +802,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
 
     private func parentLocation() -> Location? {
         switch location {
-        case .home, .thisPC: return nil
+        case .home, .thisPC, .trash: return nil
         case .search(let u, _): return .folder(u)
         case .folder(let u):
             if u.path == "/" { return .thisPC }
@@ -661,6 +816,10 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     func browserOpen(_ items: [FileItem], newTab: Bool) { open(items, newTab: newTab) }
 
     func open(_ items: [FileItem], newTab: Bool = false, newWindow: Bool = false) {
+        if location.isTrash {
+            if !items.isEmpty { PropertiesWindow.show(items.map(\.url)) }
+            return
+        }
         if items.count == 1, items[0].isFolder {
             let u = items[0].isSymlink ? items[0].url.resolvingSymlinksInPath() : items[0].url
             if newWindow { (NSApp.delegate as? AppDelegate)?.newWindow(.folder(u)) }
@@ -735,10 +894,12 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     }
 
     func browserValidateDrop(urls: [URL], onto item: FileItem?, info: NSDraggingInfo) -> NSDragOperation {
+        if location.isTrash { return navPaneValidateTrashDrop(urls: urls) }
         guard let dest = item?.url ?? currentFolder else { return [] }
         return dropOperation(urls: urls, dest: dest, info: info)
     }
     func browserDrop(urls: [URL], onto item: FileItem?, info: NSDraggingInfo) -> Bool {
+        if location.isTrash { return navPaneTrashDrop(urls: urls) }
         guard let dest = item?.url ?? currentFolder else { return false }
         return performDrop(urls: urls, dest: dest, info: info)
     }
@@ -754,6 +915,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         if newTab { host?.addTab(loc, activate: false) } else if loc != location { navigate(to: loc) }
     }
     func navPaneMenu(for node: NavNode) -> NSMenu? {
+        if node.kind == .trash { return trashNavMenu() }
         guard let u = node.url else {
             let m = NSMenu.make()
             if let loc = node.location {
@@ -762,10 +924,22 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
             }
             return m
         }
-        return itemMenu([FileItem(url: u)], fromNav: true)
+        return itemMenu([FileItem(url: u)], fromNav: true, allowNavDelete: node.kind == .folder)
     }
     func navPaneDrop(urls: [URL], into dir: URL, info: NSDraggingInfo) -> Bool { performDrop(urls: urls, dest: dir, info: info) }
     func navPaneValidateDrop(urls: [URL], into dir: URL, info: NSDraggingInfo) -> NSDragOperation { dropOperation(urls: urls, dest: dir, info: info) }
+    func navPaneEject(_ url: URL) { ejectVolume(url) }
+    func navPaneValidateTrashDrop(urls: [URL]) -> NSDragOperation {
+        guard !urls.isEmpty else { return [] }
+        let valid = urls.contains { !VolumeOps.shared.isProtected($0) && !TrashService.shared.isInsideTrash($0) }
+        return valid ? .move : []
+    }
+    func navPaneTrashDrop(urls: [URL]) -> Bool {
+        let targets = urls.filter { !VolumeOps.shared.isProtected($0) && !TrashService.shared.isInsideTrash($0) }
+        guard !targets.isEmpty else { return false }
+        trashURLs(targets)
+        return true
+    }
 
     // MARK: - AddressBarDelegate
 
@@ -775,6 +949,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         switch location {
         case .home: return "Home"
         case .thisPC: return "This PC"
+        case .trash: return "Recycle Bin"
         case .folder(let u), .search(let u, _): return u.path
         }
     }
@@ -787,6 +962,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         switch lower {
         case "home": navigate(to: .home); return
         case "this pc", "computer", "my computer": navigate(to: .thisPC); return
+        case "recycle bin", "trash", "~/.trash": navigate(to: .trash); return
         case "cmd", "cmd.exe", "powershell", "pwsh", "terminal", "wt", "bash", "zsh":
             openTerminal(at: cwd); return
         case "code", "code .":
@@ -878,6 +1054,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     }
     @objc func goHome(_ sender: Any?) { navigate(to: .home) }
     @objc func goThisPC(_ sender: Any?) { navigate(to: .thisPC) }
+    @objc func goTrash(_ sender: Any?) { navigate(to: .trash) }
     @objc func goFolder(_ sender: NSMenuItem) {
         if let p = sender.representedObject as? String { navigate(to: .folder(URL(fileURLWithPath: p))) }
     }
@@ -921,15 +1098,103 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
     @objc func selectNone(_ sender: Any?) { browser?.select([], scroll: false); browserSelectionChanged() }
     @objc func invertSelection(_ sender: Any?) { browser?.invertSelection(); browserSelectionChanged() }
 
+    private func deletableURLs(from urls: [URL]) -> [URL] {
+        urls.filter { !VolumeOps.shared.isProtected($0) }
+    }
+
+    func trashURLs(_ urls: [URL]) {
+        let targets = deletableURLs(from: urls)
+        guard !targets.isEmpty else { NSSound.beep(); return }
+        FileOps.shared.trash(targets, window: view.window) { [weak self] in
+            self?.handlePostDeletion()
+        }
+    }
+
+    func deleteURLsPermanently(_ urls: [URL]) {
+        let targets = deletableURLs(from: urls)
+        guard !targets.isEmpty else { NSSound.beep(); return }
+        FileOps.shared.deletePermanently(targets, window: view.window) { [weak self] in
+            self?.handlePostDeletion()
+        }
+    }
+
+    private func handlePostDeletion() {
+        nav.reloadTree()
+        if let cur = currentFolder, !cur.isDirectoryOnDisk {
+            let parent = cur.deletingLastPathComponent()
+            if parent.isDirectoryOnDisk && parent.path != cur.path {
+                navigate(to: .folder(parent), record: false)
+            } else {
+                navigate(to: .thisPC, record: false)
+            }
+            return
+        }
+        reload()
+    }
+
     @objc func delete(_ sender: Any?) {
         let sel = selectedItems
-        guard !sel.isEmpty, location.folderURL != nil else { return }
-        FileOps.shared.trash(sel.map(\.url), window: view.window) { [weak self] in self?.reload() }
+        guard !sel.isEmpty, location.usesBrowser else { return }
+        if location.isTrash {
+            deleteURLsPermanently(sel.map(\.url))
+        } else {
+            trashURLs(sel.map(\.url))
+        }
     }
     @objc func deletePermanently(_ sender: Any?) {
         let sel = selectedItems
-        guard !sel.isEmpty else { return }
-        FileOps.shared.deletePermanently(sel.map(\.url), window: view.window) { [weak self] in self?.reload() }
+        guard !sel.isEmpty, location.usesBrowser else { return }
+        deleteURLsPermanently(sel.map(\.url))
+    }
+
+    @objc func emptyRecycleBin(_ sender: Any?) {
+        TrashService.shared.emptyTrash(window: view.window) { [weak self] in
+            if self?.location.isTrash == true { self?.reloadTrash() }
+        }
+    }
+
+    @objc func restoreSelectedOrAll(_ sender: Any?) {
+        guard location.isTrash else { return }
+        let sel = selectedItems
+        if !sel.isEmpty {
+            TrashService.shared.restore(sel.map(\.url), window: view.window) { [weak self] in self?.reloadTrash() }
+            return
+        }
+        guard !allItems.isEmpty else { return }
+        let a = NSAlert()
+        a.messageText = "Restore all items"
+        a.informativeText = "Are you sure you want to restore all \(Fmt.items(allItems.count)) from the Recycle Bin?"
+        a.addButton(withTitle: "Restore All")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        TrashService.shared.restore(allItems.map(\.url), window: view.window) { [weak self] in self?.reloadTrash() }
+    }
+
+    func restoreURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        TrashService.shared.restore(urls, window: view.window) { [weak self] in
+            if self?.location.isTrash == true { self?.reloadTrash() }
+        }
+    }
+
+    func ejectVolume(_ url: URL) {
+        VolumeOps.shared.eject(url, window: view.window)
+    }
+
+    private var ejectTargetVolume: URL? {
+        if location == .thisPC, let first = selectedItems.first,
+           VolumeOps.shared.isMountedVolume(first.url), VolumeOps.shared.isEjectable(first.url) {
+            return first.url
+        }
+        if let cur = location.folderURL, let vol = VolumeOps.shared.ejectableVolumeContaining(cur) {
+            return vol
+        }
+        return nil
+    }
+
+    @objc func ejectSelected(_ sender: Any?) {
+        guard let vol = ejectTargetVolume else { return }
+        ejectVolume(vol)
     }
     @objc func renameSelected(_ sender: Any?) {
         guard let it = selectedItems.first, location.folderURL != nil else { return }
@@ -959,6 +1224,7 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         let sel = selectedItems
         if !sel.isEmpty { PropertiesWindow.show(sel.map(\.url)) }
         else if let u = location.folderURL { PropertiesWindow.show([u]) }
+        else if location.isTrash { PropertiesWindow.show([TrashService.shared.homeTrashURL]) }
     }
 
     @objc func openTerminalHere(_ sender: Any?) {
@@ -994,9 +1260,19 @@ final class TabController: NSViewController, BrowserDelegate, NavPaneDelegate, A
         case #selector(goBack(_:)): return !backStack.isEmpty
         case #selector(goForward(_:)): return !forwardStack.isEmpty
         case #selector(goUp(_:)): return parentLocation() != nil
-        case #selector(cut(_:)), #selector(copy(_:)), #selector(delete(_:)), #selector(deletePermanently(_:)): return !sel.isEmpty
+        case #selector(cut(_:)), #selector(copy(_:)): return !sel.isEmpty
+        case #selector(delete(_:)), #selector(deletePermanently(_:)):
+            return location.usesBrowser && !deletableURLs(from: sel.map(\.url)).isEmpty
+        case #selector(emptyRecycleBin(_:)): return TrashService.shared.canEmpty
+        case #selector(ejectSelected(_:)):
+            if let vol = ejectTargetVolume {
+                item.title = "Eject \"\(FileItem.displayName(for: vol))\""
+                return !VolumeOps.shared.isEjecting(vol)
+            }
+            item.title = "Eject"
+            return false
         case #selector(paste(_:)): return currentFolder != nil && FileOps.shared.canPaste
-        case #selector(renameSelected(_:)): return sel.count == 1
+        case #selector(renameSelected(_:)): return sel.count == 1 && !location.isTrash && location.folderURL != nil
         case #selector(newFolder(_:)): return currentFolder != nil
         case #selector(undoFileOp(_:)):
             item.title = FileOps.shared.undoName ?? "Undo"

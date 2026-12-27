@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = GitStatusCenter.shared
+        _ = TrashService.shared
         buildMenu()
         let cliPaths = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") && FileManager.default.fileExists(atPath: $0) }
         if !cliPaths.isEmpty { self.application(NSApp, open: cliPaths.map { URL(fileURLWithPath: $0) }) }
@@ -89,6 +90,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         newWindow(activeTab?.location ?? .home)
     }
 
+    @objc func showAbout(_ sender: Any?) {
+        let urlString = "https://github.com/LocalJoost/MacWinExplorer"
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let credits = NSAttributedString(
+            string: urlString,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .paragraphStyle: style,
+                .link: URL(string: urlString)!,
+            ]
+        )
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+
     // MARK: Menu
 
     private func buildMenu() {
@@ -96,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Explorer", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About Explorer", action: #selector(showAbout(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         let svc = NSMenuItem(title: "Services", action: nil, keyEquivalent: "")
         svc.submenu = NSMenu()
@@ -122,6 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item(file, "New Window", #selector(newWindowAction(_:)), "n")
         item(file, "New Tab", #selector(ExplorerWindowController.newTab(_:)), "t")
         item(file, "New Folder", #selector(TabController.newFolder(_:)), "n", [.command, .shift])
+        file.addItem(.separator())
+        item(file, "Eject", #selector(TabController.ejectSelected(_:)), "")
+        item(file, "Empty Recycle Bin...", #selector(TabController.emptyRecycleBin(_:)), "\u{8}", [.command, .shift])
         file.addItem(.separator())
         item(file, "Open in Terminal", #selector(TabController.openTerminalHere(_:)), "")
         item(file, "Properties", #selector(TabController.showProperties(_:)), "i")
@@ -175,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         go.addItem(.separator())
         item(go, "Home", #selector(TabController.goHome(_:)), "h", [.command, .shift])
         item(go, "This PC", #selector(TabController.goThisPC(_:)), "c", [.command, .option])
+        item(go, "Recycle Bin", #selector(TabController.goTrash(_:)), "")
         let h = FileManager.default.homeDirectoryForCurrentUser
         for (n, k) in [("Desktop", "d"), ("Documents", "o"), ("Downloads", "l"), ("Pictures", ""), ("Music", ""), ("Movies", "")] {
             let i = go.addItem(withTitle: n, action: #selector(TabController.goFolder(_:)), keyEquivalent: k)
