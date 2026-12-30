@@ -264,6 +264,131 @@ final class ExplorerCoreTests: XCTestCase {
         XCTAssertEqual(remaining.count, 3)
     }
 
+    // MARK: - FileTransfer (NSFileCoordinator / NSFilePresenter)
+
+    /// Simulates a lazy file presenter that pre-allocates a sparse zero-filled placeholder file
+    /// and only populates real contents when `relinquishPresentedItem(toReader:)` fires.
+    private final class LazyPlaceholderPresenter: NSObject, NSFilePresenter {
+        let presentedItemURL: URL?
+        let presentedItemOperationQueue: OperationQueue = {
+            let q = OperationQueue()
+            q.maxConcurrentOperationCount = 1
+            return q
+        }()
+        let payload: Data
+        private(set) var readerRelinquishCount = 0
+
+        init(url: URL, payload: Data) {
+            self.presentedItemURL = url
+            self.payload = payload
+            super.init()
+        }
+
+        func relinquishPresentedItem(toReader reader: @escaping @Sendable ((@Sendable () -> Void)?) -> Void) {
+            readerRelinquishCount += 1
+            if let url = presentedItemURL {
+                try? payload.write(to: url, options: [])
+            }
+            reader(nil)
+        }
+    }
+
+    private func createSparsePlaceholder(at url: URL, size: UInt64) throws {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: url)
+        try fh.truncate(atOffset: size)
+        try fh.close()
+    }
+
+    func testCopyTriggersNSFilePresenterMaterialization() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ExplorerCoordinatedCopy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let payload = Data("\u{FEFF}2026-12-30 07:48:58 [INFO] Sample diagnostic log\r\n".utf8)
+            + Data(repeating: UInt8(ascii: "A"), count: 3830)
+        let src = root.appendingPathComponent("diagnostics.log")
+        let dst = root.appendingPathComponent("pasted.log")
+        try createSparsePlaceholder(at: src, size: UInt64(payload.count))
+
+        // Confirm placeholder starts out as all zeros (same logical size, 0 non-zero bytes).
+        let before = try Data(contentsOf: src)
+        XCTAssertEqual(before.count, payload.count)
+        XCTAssertTrue(before.allSatisfy { $0 == 0 })
+
+        let presenter = LazyPlaceholderPresenter(url: src, payload: payload)
+        NSFileCoordinator.addFilePresenter(presenter)
+        defer { NSFileCoordinator.removeFilePresenter(presenter) }
+
+        try FileTransfer.copyItem(at: src, to: dst)
+
+        let copied = try Data(contentsOf: dst)
+        XCTAssertEqual(presenter.readerRelinquishCount, 1, "Copy must coordinate reading so registered file presenters materialize the file")
+        XCTAssertEqual(copied, payload, "Copied file must contain materialized data, not zero-filled placeholder bytes")
+    }
+
+    func testCopyDirectoryTriggersChildFilePresenter() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ExplorerCoordinatedDirCopy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let srcDir = root.appendingPathComponent("SampleLogs")
+        let nestedDir = srcDir.appendingPathComponent("sub")
+        let dstDir = root.appendingPathComponent("PastedLogs")
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+
+        let payload = Data("materialized nested log contents".utf8)
+        let childSrc = nestedDir.appendingPathComponent("diag.log")
+        try createSparsePlaceholder(at: childSrc, size: UInt64(payload.count))
+
+        let presenter = LazyPlaceholderPresenter(url: childSrc, payload: payload)
+        NSFileCoordinator.addFilePresenter(presenter)
+        defer { NSFileCoordinator.removeFilePresenter(presenter) }
+
+        try FileTransfer.copyItem(at: srcDir, to: dstDir)
+
+        let copiedChild = try Data(contentsOf: dstDir.appendingPathComponent("sub/diag.log"))
+        XCTAssertGreaterThanOrEqual(presenter.readerRelinquishCount, 1, "Copying a folder must coordinate child file presenters")
+        XCTAssertEqual(copiedChild, payload)
+    }
+
+    func testMoveTriggersNSFilePresenter() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ExplorerCoordinatedMove-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let payload = Data("materialized before move".utf8)
+        let src = root.appendingPathComponent("placeholder.log")
+        let dst = root.appendingPathComponent("moved.log")
+        try createSparsePlaceholder(at: src, size: UInt64(payload.count))
+
+        let presenter = LazyPlaceholderPresenter(url: src, payload: payload)
+        NSFileCoordinator.addFilePresenter(presenter)
+        defer { NSFileCoordinator.removeFilePresenter(presenter) }
+
+        try FileTransfer.moveItem(at: src, to: dst)
+
+        let moved = try Data(contentsOf: dst)
+        XCTAssertEqual(presenter.readerRelinquishCount, 1)
+        XCTAssertEqual(moved, payload)
+    }
+
+    func testCopyPreservesSymlinkIncludingDanglingLink() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ExplorerSymlinkCopy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let link = root.appendingPathComponent("dangling")
+        let dst = root.appendingPathComponent("dangling-copy")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/target/path")
+
+        try FileTransfer.copyItem(at: link, to: dst)
+
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dst.path), "/nonexistent/target/path")
+    }
+
     // MARK: - Synthetic .DS_Store builder for testing
 
     private func buildTwoLevelDSStore(
