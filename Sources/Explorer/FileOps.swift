@@ -1,4 +1,5 @@
 import AppKit
+import ExplorerCore
 
 /// File operations with Explorer semantics (conflict prompts, "- Copy" names, undo).
 final class FileOps {
@@ -160,7 +161,9 @@ final class FileOps {
 
     func copy(_ urls: [URL], to dir: URL, window: NSWindow?, completion: @escaping ([URL]) -> Void = { _ in }) {
         guard let p = plan(urls, to: dir, isCopy: true, window: window), !p.pairs.isEmpty else { completion([]); return }
-        execute(p, verb: "Copying", window: window, op: { src, dst in try self.fm.copyItem(at: src, to: dst) }) { done in
+        execute(p, verb: "Copying", window: window, op: { src, dst, onCancel in
+            try FileTransfer.copyItem(at: src, to: dst, fileManager: self.fm, registerCancel: onCancel)
+        }) { done in
             if !done.isEmpty {
                 self.record("Undo Copy", undo: { for (_, d) in done { try? self.fm.trashItem(at: d, resultingItemURL: nil) } })
             }
@@ -170,7 +173,9 @@ final class FileOps {
 
     func move(_ urls: [URL], to dir: URL, window: NSWindow?, completion: @escaping ([URL]) -> Void = { _ in }) {
         guard let p = plan(urls, to: dir, isCopy: false, window: window), !p.pairs.isEmpty else { completion([]); return }
-        execute(p, verb: "Moving", window: window, op: { src, dst in try self.fm.moveItem(at: src, to: dst) }) { done in
+        execute(p, verb: "Moving", window: window, op: { src, dst, onCancel in
+            try FileTransfer.moveItem(at: src, to: dst, fileManager: self.fm, registerCancel: onCancel)
+        }) { done in
             if !done.isEmpty {
                 self.record("Undo Move", undo: {
                     for (s, d) in done { try? self.fm.moveItem(at: d, to: s) }
@@ -211,12 +216,14 @@ final class FileOps {
         }
         guard !pairs.isEmpty else { completion([]); return }
         let p = Plan(pairs: pairs, replaced: replaced)
-        execute(p, verb: "Restoring", window: window, op: { src, dst in try self.fm.moveItem(at: src, to: dst) }) { done in
+        execute(p, verb: "Restoring", window: window, op: { src, dst, onCancel in
+            try FileTransfer.moveItem(at: src, to: dst, fileManager: self.fm, registerCancel: onCancel)
+        }) { done in
             completion(done.map(\.0))
         }
     }
 
-    private func execute(_ plan: Plan, verb: String, window: NSWindow?, op: @escaping (URL, URL) throws -> Void, completion: @escaping ([(URL, URL)]) -> Void) {
+    private func execute(_ plan: Plan, verb: String, window: NSWindow?, op: @escaping (URL, URL, @escaping (@escaping () -> Void) -> Void) throws -> Void, completion: @escaping ([(URL, URL)]) -> Void) {
         let progress = OperationProgress(title: "\(verb) \(Fmt.items(plan.pairs.count))", total: plan.pairs.count)
         let showTimer = DispatchWorkItem { progress.show() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: showTimer)
@@ -232,7 +239,16 @@ final class FileOps {
             for (i, (s, d)) in plan.pairs.enumerated() {
                 if progress.cancelled { break }
                 DispatchQueue.main.async { progress.update(i, name: s.lastPathComponent, dest: d.deletingLastPathComponent().lastPathComponent) }
-                do { try op(s, d); done.append((s, d)) } catch { errors.append("\(s.lastPathComponent): \(error.localizedDescription)") }
+                do {
+                    try op(s, d) { cancelHandler in progress.setActiveCancel(cancelHandler) }
+                    progress.setActiveCancel(nil)
+                    done.append((s, d))
+                } catch {
+                    progress.setActiveCancel(nil)
+                    if !progress.cancelled {
+                        errors.append("\(s.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
             }
             DispatchQueue.main.async {
                 showTimer.cancel()
@@ -448,9 +464,19 @@ final class OperationProgress {
     private let sub = NSTextField(labelWithString: "")
     private let title: String
     private let total: Int
+    private let lock = NSLock()
+    private var activeCancel: (() -> Void)?
     private(set) var cancelled = false
 
     init(title: String, total: Int) { self.title = title; self.total = total }
+
+    func setActiveCancel(_ handler: (() -> Void)?) {
+        lock.lock()
+        activeCancel = handler
+        let alreadyCancelled = cancelled
+        lock.unlock()
+        if alreadyCancelled { handler?() }
+    }
 
     func show() {
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 130), styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -491,5 +517,11 @@ final class OperationProgress {
     }
 
     func close() { panel?.close(); panel = nil }
-    @objc private func doCancel() { cancelled = true }
+    @objc private func doCancel() {
+        lock.lock()
+        cancelled = true
+        let handler = activeCancel
+        lock.unlock()
+        handler?()
+    }
 }
